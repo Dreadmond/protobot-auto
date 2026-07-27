@@ -9,6 +9,7 @@
 #include <Wire.h>
 #include <WiFi.h>
 #include <PubSubClient.h>
+#include <ArduinoOTA.h>
 #include "secrets.h"
 
 CodeCell myCodeCell;
@@ -32,7 +33,12 @@ static float p_kp = 0.9f, p_kd = 0.15f;
 static float p_cruise = 62.0f, p_turn = 60.0f, p_rev = 58.0f;
 static float p_cliff_ratio = 0.50f, p_tilt = 20.0f;
 static uint16_t p_front_delta = 200;
+static float p_trim_max = 26.0f;   // max differential; 12 was far too little
 static bool  enabled = true;       // MQTT "stop" / "go"
+// manual drive: set by "drive <left> <right>" (-100..100), expires so a lost
+// link cannot leave the robot driving.
+static int8_t  man_l = 0, man_r = 0;
+static uint32_t man_until = 0;
 
 // ── state ─────────────────────────────────────────────────────────────────
 enum St { IDLE_USB, WAIT_FLIP, CALIBRATE, CRUISE, ESCAPE_REV, ESCAPE_TURN };
@@ -72,8 +78,13 @@ static int32_t frontRead() {
 
 // ── motors ────────────────────────────────────────────────────────────────
 static void motors(float d1, float d2, bool f1, bool f2) {
-  myCodeCell.Drive1.Drive(f1, (uint8_t)d1);
-  myCodeCell.Drive2.Drive(f2, (uint8_t)d2);
+  myCodeCell.Drive1.Drive(f1, (uint8_t)(d1 < DUTY_MIN ? 0 : (d1 > DUTY_MAX ? DUTY_MAX : d1)));
+  myCodeCell.Drive2.Drive(f2, (uint8_t)(d2 < DUTY_MIN ? 0 : (d2 > DUTY_MAX ? DUTY_MAX : d2)));
+}
+// Signed per-wheel drive: negative = reverse. Used by manual control.
+static void motorsSigned(int l, int r) {
+  myCodeCell.Drive1.Drive(l >= 0 ? M1_FWD : !M1_FWD, (uint8_t)(abs(l) < DUTY_MIN ? 0 : min(abs(l), (int)DUTY_MAX)));
+  myCodeCell.Drive2.Drive(r >= 0 ? M2_FWD : !M2_FWD, (uint8_t)(abs(r) < DUTY_MIN ? 0 : min(abs(r), (int)DUTY_MAX)));
 }
 static void motorsStop() { motors(0, 0, M1_FWD, M2_FWD); }
 static void enter(St s)  { st = s; phase_ticks = 0; prev_err = 0; }
@@ -97,6 +108,7 @@ static bool setParam(const char* k, float v) {
   else if (!strcmp(k,"cliff"))  p_cliff_ratio = clampf(v, 0.1f, 0.95f);
   else if (!strcmp(k,"front"))  p_front_delta = (uint16_t)v;
   else if (!strcmp(k,"tilt"))   p_tilt = v;
+  else if (!strcmp(k,"trim"))   p_trim_max = clampf(v, 0.0f, 45.0f);
   else return false;
   if (floor_cal) cliff_thr = (uint16_t)(floor_cal * p_cliff_ratio);
   return true;
@@ -117,6 +129,14 @@ static void onCmd(char* topic, byte* payload, unsigned int len) {
   if      (!strcmp(c, "stop")) { enabled = false; motorsStop(); }
   else if (!strcmp(c, "go"))   { enabled = true; }
   else if (!strcmp(c, "recal")){ cal_sum = 0; cal_n = 0; enter(CALIBRATE); }
+  else if (!strncmp(c, "drive ", 6)) {
+    int l = 0, r = 0;
+    if (sscanf(c + 6, "%d %d", &l, &r) == 2) {
+      man_l = (int8_t)constrain(l, -100, 100);
+      man_r = (int8_t)constrain(r, -100, 100);
+      man_until = millis() + 1500;   // dead-man: repeat to keep driving
+    }
+  }
   else if (!strncmp(c, "set ", 4)) {
     char* eq = strchr(c + 4, '=');
     if (eq) { *eq = 0; setParam(c + 4, atof(eq + 1)); }
@@ -157,6 +177,12 @@ void setup() {
   mqtt.setServer(MQTT_HOST, MQTT_PORT);
   mqtt.setSocketTimeout(1);
   mqtt.setCallback(onCmd);
+  ArduinoOTA.setHostname("protobot");
+  ArduinoOTA.setPassword("honey1");
+  // Motors off for the duration of an update - an OTA reboot mid-drive is how
+  // you find out where the robot ends up.
+  ArduinoOTA.onStart([]() { enabled = false; motorsStop(); });
+  ArduinoOTA.begin();
   Serial.printf(">> protobot-wander v4 | front sensor %s\n", front_ok ? "OK" : "FAILED");
 }
 
@@ -165,6 +191,17 @@ void loop() {
   tick++;
   const uint32_t now_ms = millis();
   netPump(now_ms);
+  if (WiFi.status() == WL_CONNECTED) ArduinoOTA.handle();
+
+  // Manual drive overrides autonomy while the dead-man window is open.
+  if (man_until && now_ms < man_until) {
+    motorsSigned(man_l, man_r);
+    myCodeCell.LED(40, 0, 40);
+    if ((now_ms - last_pub) >= 500) { last_pub = now_ms; }
+    return;
+  } else if (man_until && now_ms >= man_until) {
+    man_until = 0; man_l = man_r = 0; motorsStop();
+  }
 
   const uint16_t base = myCodeCell.Light_ProximityRead();
   float roll = 0, pitch = 0, yaw = 0;
@@ -217,7 +254,7 @@ void loop() {
         break;
       }
       const float err  = angDiff(tgt_yaw, yaw);
-      const float trim = clampf(p_kp * err + p_kd * (err - prev_err) * HZ, -12.0f, 12.0f);
+      const float trim = clampf(p_kp * err + p_kd * (err - prev_err) * HZ, -p_trim_max, p_trim_max);
       prev_err = err;
       motors(clampf(p_cruise + trim, DUTY_MIN, DUTY_MAX),
              clampf(p_cruise - trim, DUTY_MIN, DUTY_MAX), M1_FWD, M2_FWD);
@@ -255,9 +292,9 @@ void loop() {
     char b[240];
     snprintf(b, sizeof b,
       "{\"st\":\"%s\",\"base\":%u,\"front\":%ld,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,"
-      "\"tgt\":%.1f,\"floor\":%u,\"thr\":%u,\"batt\":%u,\"bat_run\":%d,\"inv\":%d,\"en\":%d,\"rssi\":%d}",
+      "\"tgt\":%.1f,\"floor\":%u,\"thr\":%u,\"batt\":%u,\"bat_run\":%d,\"inv\":%d,\"en\":%d,\"rssi\":%d,\"ip\":\"%s\"}",
       ST_NAME[st], base, (long)fr, roll, pitch, yaw, tgt_yaw, floor_cal, cliff_thr,
-      myCodeCell.BatteryLevelRead(), onBattery, inverted, enabled, WiFi.RSSI());
+      myCodeCell.BatteryLevelRead(), onBattery, inverted, enabled, WiFi.RSSI(), WiFi.localIP().toString().c_str());
     mqtt.publish("protobot/telemetry", b);
   }
 }
