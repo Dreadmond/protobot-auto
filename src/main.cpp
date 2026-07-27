@@ -29,10 +29,12 @@ CodeCell myCodeCell;
 #define VCNL4030_ADDR  0x51
 
 // ── live-tunable (MQTT: "set kp=1.2") ─────────────────────────────────────
-static float p_kp = 0.9f, p_kd = 0.15f;
-static float p_cruise = 62.0f, p_turn = 60.0f, p_rev = 58.0f;
+static float p_kp = 0.35f, p_kd = 0.05f;   // 0.9/0.15 saturated and spun
+static float p_cruise = 70.0f, p_turn = 62.0f, p_rev = 60.0f;  // headroom above deadzone
 static float p_cliff_ratio = 0.50f, p_tilt = 20.0f;
-static uint16_t p_front_delta = 200;
+static uint16_t p_front_delta = 40;   // measured noise is +/-7; 200 never tripped
+static float p_impact = 20.0f;   // measured: normal driving peaks ~10.8 m/s^2
+                                 // (turns generate the most); 4.0 false-triggered constantly         // m/s^2 of linear accel = a bump
 static float p_trim_max = 26.0f;   // max differential; 12 was far too little
 static bool  enabled = true;       // MQTT "stop" / "go"
 // manual drive: set by "drive <left> <right>" (-100..100), expires so a lost
@@ -50,6 +52,7 @@ static uint8_t  cliff_streak = 0, front_streak = 0;
 static uint16_t phase_ticks = 0;
 static bool     front_ok = false;
 static float    cal_roll = 0, cal_pitch = 0, tgt_yaw = 0, prev_err = 0;
+static float    last_impact = 0;   // linear-accel magnitude, for tuning
 
 static WiFiClient wc;
 static PubSubClient mqtt(wc);
@@ -67,7 +70,16 @@ static bool frontInit() {
   Wire.write((uint8_t)0x04); Wire.write((uint8_t)0x11); Wire.write((uint8_t)0x00);
   return (Wire.endTransmission(true) == 0);
 }
+static uint32_t front_bad = 0;
+static int32_t frontReadRaw();
 static int32_t frontRead() {
+  int32_t v = frontReadRaw();
+  if (v <= 0) {                       // 0 or bus error = sensor lost its config
+    if (++front_bad >= 5) { front_bad = 0; front_ok = frontInit(); }
+  } else front_bad = 0;
+  return v;
+}
+static int32_t frontReadRaw() {
   Wire.beginTransmission(VCNL4030_ADDR);
   Wire.write((uint8_t)0x08);
   if (Wire.endTransmission(false) != 0) return -1;
@@ -109,6 +121,7 @@ static bool setParam(const char* k, float v) {
   else if (!strcmp(k,"front"))  p_front_delta = (uint16_t)v;
   else if (!strcmp(k,"tilt"))   p_tilt = v;
   else if (!strcmp(k,"trim"))   p_trim_max = clampf(v, 0.0f, 45.0f);
+  else if (!strcmp(k,"impact")) p_impact = v;
   else return false;
   if (floor_cal) cliff_thr = (uint16_t)(floor_cal * p_cliff_ratio);
   return true;
@@ -166,7 +179,7 @@ static void netPump(uint32_t now_ms) {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  myCodeCell.Init(LIGHT + MOTION_ROTATION);
+  myCodeCell.Init(LIGHT + MOTION_ROTATION + MOTION_LINEAR_ACC);
   myCodeCell.LED_SetBrightness(0);
   myCodeCell.Drive1.Init();
   myCodeCell.Drive2.Init();
@@ -193,19 +206,31 @@ void loop() {
   netPump(now_ms);
   if (WiFi.status() == WL_CONNECTED) ArduinoOTA.handle();
 
+  const uint16_t base = myCodeCell.Light_ProximityRead();
+  float roll = 0, pitch = 0, yaw = 0;
+  myCodeCell.Motion_RotationRead(roll, pitch, yaw);
+
   // Manual drive overrides autonomy while the dead-man window is open.
   if (man_until && now_ms < man_until) {
+    { float ax=0,ay=0,az=0; myCodeCell.Motion_LinearAccRead(ax,ay,az); last_impact = sqrtf(ax*ax+ay*ay+az*az); }
     motorsSigned(man_l, man_r);
     myCodeCell.LED(40, 0, 40);
-    if ((now_ms - last_pub) >= 500) { last_pub = now_ms; }
+    if (mqtt.connected() && (now_ms - last_pub) >= 500) {
+      last_pub = now_ms;
+      const int32_t fr = front_ok ? frontRead() : -1;
+      char b[200];
+      snprintf(b, sizeof b,
+        "{\"st\":\"manual\",\"base\":%u,\"front\":%ld,\"roll\":%.1f,\"pitch\":%.1f,"
+        "\"yaw\":%.1f,\"imp\":%.1f,\"l\":%d,\"r\":%d,\"batt\":%u,\"rssi\":%d}",
+        base, (long)fr, roll, pitch, yaw, last_impact, man_l, man_r,
+        myCodeCell.BatteryLevelRead(), WiFi.RSSI());
+      mqtt.publish("protobot/telemetry", b);
+    }
     return;
   } else if (man_until && now_ms >= man_until) {
     man_until = 0; man_l = man_r = 0; motorsStop();
   }
 
-  const uint16_t base = myCodeCell.Light_ProximityRead();
-  float roll = 0, pitch = 0, yaw = 0;
-  myCodeCell.Motion_RotationRead(roll, pitch, yaw);
   const bool onBattery = (myCodeCell.PowerStateRead() == POWER_BAT_RUN);
   const bool inverted  = (fabsf(roll) > 150.0f);
 
@@ -246,7 +271,17 @@ void loop() {
       cliff_streak = cliff ? cliff_streak + 1 : 0;
       front_streak = obst  ? front_streak + 1 : 0;
 
+      float ax = 0, ay = 0, az = 0;
+      myCodeCell.Motion_LinearAccRead(ax, ay, az);
+      const float impact = sqrtf(ax*ax + ay*ay + az*az);
+      last_impact = impact;
       if (tilt) { motorsStop(); pubEvent("tilt", base, (long)f); enter(WAIT_FLIP); break; }
+      if (impact > p_impact) {
+        motorsStop();
+        pubEvent("impact", base, (long)f);
+        enter(ESCAPE_REV);
+        break;
+      }
       if (cliff_streak >= CONFIRM_N || front_streak >= CONFIRM_N) {
         motorsStop();
         pubEvent(cliff_streak >= CONFIRM_N ? "cliff" : "obstacle", base, (long)f);
@@ -254,7 +289,9 @@ void loop() {
         break;
       }
       const float err  = angDiff(tgt_yaw, yaw);
-      const float trim = clampf(p_kp * err + p_kd * (err - prev_err) * HZ, -p_trim_max, p_trim_max);
+      const float trim_room = p_cruise - DUTY_MIN;          // keep the inner wheel turning
+      const float trim_lim  = trim_room < p_trim_max ? trim_room : p_trim_max;
+      const float trim = clampf(p_kp * err + p_kd * (err - prev_err) * HZ, -trim_lim, trim_lim);
       prev_err = err;
       motors(clampf(p_cruise + trim, DUTY_MIN, DUTY_MAX),
              clampf(p_cruise - trim, DUTY_MIN, DUTY_MAX), M1_FWD, M2_FWD);
@@ -292,9 +329,10 @@ void loop() {
     char b[240];
     snprintf(b, sizeof b,
       "{\"st\":\"%s\",\"base\":%u,\"front\":%ld,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,"
-      "\"tgt\":%.1f,\"floor\":%u,\"thr\":%u,\"batt\":%u,\"bat_run\":%d,\"inv\":%d,\"en\":%d,\"rssi\":%d,\"ip\":\"%s\"}",
+      "\"tgt\":%.1f,\"floor\":%u,\"thr\":%u,\"batt\":%u,\"bat_run\":%d,\"inv\":%d,\"en\":%d,\"rssi\":%d,\"fmargin\":%d,\"imp\":%.1f,\"ip\":\"%s\"}",
       ST_NAME[st], base, (long)fr, roll, pitch, yaw, tgt_yaw, floor_cal, cliff_thr,
-      myCodeCell.BatteryLevelRead(), onBattery, inverted, enabled, WiFi.RSSI(), WiFi.localIP().toString().c_str());
+      myCodeCell.BatteryLevelRead(), onBattery, inverted, enabled, WiFi.RSSI(),
+      (int)((fr >= 0 && front_base) ? (long)fr - (long)front_base : 0), last_impact, WiFi.localIP().toString().c_str());
     mqtt.publish("protobot/telemetry", b);
   }
 }
