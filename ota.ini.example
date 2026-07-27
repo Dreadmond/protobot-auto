@@ -1,0 +1,7 @@
+; Copy to ota.ini (gitignored) and fill in. The robot publishes its IP in
+; protobot/telemetry. Flash wirelessly with: pio run -e protobot_ota -t upload
+[env:protobot_ota]
+extends = env:protobot
+upload_protocol = espota
+upload_port = 192.0.2.10
+upload_flags = --auth=YOUR_OTA_PASSWORD

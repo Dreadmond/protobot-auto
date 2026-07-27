@@ -177,8 +177,8 @@ void setup() {
   mqtt.setServer(MQTT_HOST, MQTT_PORT);
   mqtt.setSocketTimeout(1);
   mqtt.setCallback(onCmd);
-  ArduinoOTA.setHostname("protobot");
-  ArduinoOTA.setPassword("honey1");
+  ArduinoOTA.setHostname(OTA_HOSTNAME);
+  ArduinoOTA.setPassword(OTA_PASSWORD);
   // Motors off for the duration of an update - an OTA reboot mid-drive is how
   // you find out where the robot ends up.
   ArduinoOTA.onStart([]() { enabled = false; motorsStop(); });
